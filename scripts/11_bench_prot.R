@@ -1,17 +1,23 @@
-# 11_bench_prot.R
-# External benchmark for the protein DE methods using PXD000279 (Ramus et
-# al. HeLa + E. coli spike-in dilution series), which has KNOWN ground
-# truth: E. coli protein groups are true positives (E. coli was spiked at
-# different % between the H and L conditions), human protein groups are
-# true negatives (constant background). This is a different, independent
-# check from the real IL-10 dataset in 06_compare_real.R, which has no
-# known truth.
+# =============================================================================
+# 11_bench_prot.R  --  protein benchmark with known truth (PXD000279)
+# -----------------------------------------------------------------------------
+# PXD000279 (Cox et al. 2014, the MaxLFQ paper) mixes a constant HeLa (human)
+# background with E. coli lysate spiked at a 3:1 ratio between conditions
+# H and L (3 runs each). So the truth is known by design:
+#   E. coli protein groups = truly changed  (true positives)
+#   human protein groups   = unchanged      (true negatives)
+# This is an independent check on top of the IL-10 data (06_compare_real.R),
+# which has no known truth.
 #
 # Reuses the SAME cleanup/filter/threshold rules as 04_prot_prep.R /
 # 05_prot_de.R (drop Reverse/contaminant/site-only, >= 2/3 valid values per
 # group, padj < 0.05, BH, same explicit factor levels), just applied to
 # the H vs L contrast instead of KO vs WT. MSstats is skipped (WARN) since
 # no evidence.txt (peptide-level data) is available for this dataset.
+#
+# This script uses MaxQuant LFQ values without extra normalization. The
+# effect of normalization (none / median of all proteins / median of human
+# proteins only) is tested in 14_report_fixes.R, section D.
 #
 # Input (already placed locally):
 #   data/raw/bench_prot/proteinGroups.txt
@@ -26,6 +32,7 @@
 #   results/bench/protein_bench_{method}.csv
 #
 # Run: Rscript scripts/11_bench_prot.R
+# =============================================================================
 
 ## ---- settings ---------------------------------------------------------
 set.seed(1)
@@ -61,11 +68,10 @@ cat("Experiments found in experimentalDesign.txt:", paste(experiments, collapse 
 
 # Experiment labels are like H1, H2, H3, L1, L2, L3 -- one sample column per
 # experiment in proteinGroups.txt ("LFQ intensity H1", etc.), already
-# matching MaxQuant's own per-experiment LFQ summarization. Build the group
-# table directly from the H/L prefix (not invented -- these are the
-# experimentalDesign.txt labels themselves).
+# matching MaxQuant's own per-experiment LFQ summarization. The group is
+# simply the letter before the number (taken from experimentalDesign.txt).
 sample_ids <- sort(experiments)
-groups_from_label <- sub("[0-9]+$", "", sample_ids)
+groups_from_label <- sub("[0-9]+$", "", sample_ids)  # "H1" -> "H"
 if (!all(groups_from_label %in% group_levels)) {
   stop(sprintf("WARN: could not parse H/L group from Experiment labels: %s", paste(sample_ids, collapse = ", ")))
 }
@@ -78,6 +84,7 @@ group <- factor(design_dt$group, levels = group_levels)
 ## ---- load and clean (same rule as 04_prot_prep.R) -----------------------------
 pg <- fread(protein_groups_path)
 n_before <- nrow(pg)
+# Older MaxQuant versions call the contaminant column "Contaminant".
 flag_cols <- intersect(c("Reverse", "Contaminant", "Potential contaminant", "Only identified by site"), names(pg))
 cat(sprintf("Flag columns found: %s\n", paste(flag_cols, collapse = ", ")))
 drop_mask <- Reduce(`|`, lapply(flag_cols, function(cn) pg[[cn]] == "+"))
@@ -93,12 +100,12 @@ if (length(missing_lfq) > 0) {
 }
 lfq_mat <- as.matrix(pg[, ..lfq_target_cols]); colnames(lfq_mat) <- design_dt$sample_id
 storage.mode(lfq_mat) <- "numeric"
-lfq_mat[lfq_mat == 0] <- NA
+lfq_mat[lfq_mat == 0] <- NA  # 0 = not quantified
 log2_lfq <- log2(lfq_mat)
 
-# Preserve both requested normalization variants. MaxQuant LFQ is supplied
-# without additional sample centering; the second variant centers each
-# sample using only retained human background proteins.
+# Keep an un-centered copy. The analysis below uses MaxQuant LFQ as given;
+# a version centered on human proteins (centered_mat) is also built further
+# down, and the full normalization comparison is in 14_report_fixes.R.
 log2_lfq_raw <- log2_lfq
 
 ## ---- ground truth from Fasta.headers species tag ------------------------------
@@ -118,7 +125,7 @@ cat(sprintf("Species assignment: %d human (true negative), %d E. coli (true posi
 species_keep <- (is_human | is_ecoli) & !is_mixed
 pg <- pg[species_keep]
 log2_lfq <- log2_lfq[species_keep, , drop = FALSE]
-is_spike_truth <- is_ecoli[species_keep]
+is_spike_truth <- is_ecoli[species_keep]  # TRUE = E. coli = truly changed
 
 first_id <- function(x) sub(";.*", "", x)
 protein_id <- first_id(if ("Majority protein IDs" %in% names(pg)) pg[["Majority protein IDs"]] else pg[["Protein IDs"]])
@@ -134,11 +141,14 @@ rownames(log2_mat) <- protein_id_kept
 cat(sprintf("Shared filter (>= %d/3 valid per group) kept %d / %d protein groups (%d true E. coli positives, %d human negatives)\n",
             min_valid_per_group, sum(keep), length(keep), sum(truth), sum(!truth)))
 
+# Human-only median centering: shift each sample so the median of the
+# (unchanged) human proteins is 0. Not used for the metrics below.
 human_kept <- !truth
 centered_mat <- log2_mat
 center_offsets <- apply(centered_mat[human_kept, , drop = FALSE], 2, median, na.rm = TRUE)
 centered_mat <- sweep(centered_mat, 2, center_offsets, "-")
 
+# Column name differs depending on how the file was read.
 peptide_col <- if ("Razor + unique peptides" %in% names(pg)) "Razor + unique peptides" else "Razor...unique.peptides"
 peptide_counts <- pg[[peptide_col]][keep]
 
@@ -188,6 +198,8 @@ method_tbls <- Filter(Negate(is.null), list(limma = limma_tbl, DEqMS = deqms_tbl
 ## ---- metrics vs known truth (matched by feature_id, not row position) --------
 truth_lookup <- setNames(truth, protein_id_kept)
 
+# Sensitivity, precision, observed FDR at padj < 0.05, plus ROC AUC from
+# pROC (score = -log10 p, so smaller p = more confident call).
 compute_metrics <- function(tbl) {
   truth_vec <- unname(truth_lookup[tbl$feature_id])
   stopifnot(!anyNA(truth_vec))

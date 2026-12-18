@@ -1,10 +1,25 @@
-# 03_rna_de.R
-# Run all 4 RNA differential expression methods on the same filtered count
-# matrix from 02_rna_prep.R: DESeq2, edgeR (QL), limma-voom, and
-# log2(CPM+1) Welch t-test + BH. One output table per method, same columns,
-# same feature set, same factor levels (fairness rules in instructions.md).
+# =============================================================================
+# 03_rna_de.R  --  run the 4 RNA-seq differential expression (DE) methods
+# -----------------------------------------------------------------------------
+# Methods (all on the same filtered genes from 02_rna_prep.R):
+#   1. DESeq2         negative binomial GLM, Wald test
+#   2. edgeR QL       negative binomial GLM, quasi-likelihood F-test
+#   3. limma-voom     linear model on log-CPM with precision weights
+#   4. Welch t-test   on log2(CPM + 1), Benjamini-Hochberg (BH) correction
+#
+# To keep the comparison fair, every method uses the same genes, the same
+# group order (log2FC = KO - WT), BH-adjusted p-values, and writes a table
+# with the same columns:
+#   feature_id, gene_symbol, log2FC, stat, pvalue, padj, method, omics
+#
+# Outputs
+#   results/de/rna_<method>.csv                  one table per method
+#   results/de/rna_<method>_with_strict_sig.csv  + sig_strict column
+#                                                (padj < 0.05 and |log2FC| >= 1)
+#   figures/rna_<method>_volcano.pdf, figures/rna_<method>_pvalue_hist.pdf
 #
 # Run: Rscript scripts/03_rna_de.R
+# =============================================================================
 
 ## ---- settings ---------------------------------------------------------
 set.seed(1)
@@ -17,8 +32,8 @@ de_dir               <- "results/de"
 fig_dir              <- "figures"
 
 group_levels <- c("WT", "KO")  # WT first; log2FC = KO - WT
-padj_cutoff  <- 0.05
-lfc_cutoff   <- 1
+padj_cutoff  <- 0.05           # significance cutoff used everywhere
+lfc_cutoff   <- 1              # |log2FC| >= 1 means at least a 2-fold change
 
 suppressPackageStartupMessages({
   library(data.table)
@@ -38,20 +53,26 @@ id_map <- fread(id_map_path)
 samples <- fread(samples_path)
 samples <- samples[group %in% group_levels]
 
+# Numeric count matrix: genes as rows, samples as columns.
 feature_ids <- counts_dt$feature_id
 counts_mat <- as.matrix(counts_dt[, -1, with = FALSE])
 rownames(counts_mat) <- feature_ids
 
+# Put columns in samples.csv order so they line up with `group` below.
 rna_cols <- samples$rna_column
 stopifnot(all(rna_cols %in% colnames(counts_mat)))
 counts_mat <- counts_mat[, rna_cols, drop = FALSE]
 
+# Design matrix for ~group: column 1 = intercept (WT), column 2 = KO effect.
 group <- factor(samples$group, levels = group_levels)
 design <- model.matrix(~group)
 
+# Named vector used to add gene symbols to every result table.
 symbol_lookup <- setNames(id_map$gene_symbol, id_map$feature_id)
 
 ## ---- same volcano plot function for every method --------------------------
+# Same axes, colors and cutoffs for every method, so the plots can be
+# compared side by side. Red points pass padj < 0.05 and |log2FC| >= 1.
 plot_volcano <- function(de_table, method_name, out_path) {
   de_table$sig <- with(de_table, !is.na(padj) & padj < padj_cutoff & abs(log2FC) >= lfc_cutoff)
   p <- ggplot(de_table, aes(log2FC, -log10(pvalue), color = sig)) +
@@ -66,6 +87,7 @@ plot_volcano <- function(de_table, method_name, out_path) {
 }
 
 ## ---- shared result-table builder ------------------------------------------
+# Every method's output is put into this one format.
 make_table <- function(feature_id, log2FC, stat, pvalue, padj, method) {
   data.table(
     feature_id = feature_id,
@@ -79,6 +101,9 @@ make_table <- function(feature_id, log2FC, stat, pvalue, padj, method) {
   )
 }
 
+# Checks a result table (right columns, same genes) and saves a p-value
+# histogram. A healthy histogram is flat with a peak near 0; a pile-up near
+# 1 suggests a badly calibrated test.
 check_table <- function(tbl, method_name) {
   required_cols <- c("feature_id", "gene_symbol", "log2FC", "stat", "pvalue", "padj", "method", "omics")
   ok_cols <- all(required_cols %in% names(tbl))
@@ -89,6 +114,7 @@ check_table <- function(tbl, method_name) {
   # p-value histogram check (diagnostic plot saved to figures/, same binning
   # and labels for every method so plots are directly comparable)
   hist_counts <- hist(tbl$pvalue, breaks = 20, plot = FALSE)$counts
+  # "U-shaped" = last bin (p near 1) holds more than twice the average bin.
   u_shaped <- hist_counts[1] > 0 && hist_counts[length(hist_counts)] > mean(hist_counts) * 2
   cat(sprintf("%s: %s p-value histogram not obviously U-shaped/piled near 1\n",
               if (!u_shaped) "PASS" else "WARN", method_name))
@@ -107,8 +133,13 @@ check_table <- function(tbl, method_name) {
 txi_filtered <- readRDS(txi_filtered_path)
 stopifnot(identical(colnames(txi_filtered$counts), rna_cols))
 dds <- DESeqDataSetFromTximport(txi_filtered, colData = DataFrame(group = group), design = ~group)
-dds <- DESeq(dds)
+dds <- DESeq(dds)  # size factors, dispersions, GLM fit and Wald test
+# independentFiltering = FALSE: DESeq2 would otherwise drop low-count genes
+# from the BH correction, which would make its tested gene set differ from
+# the other methods.
 res_deseq2 <- results(dds, contrast = c("group", "KO", "WT"), independentFiltering = FALSE)
+# Genes with a p-value but padj = NA were flagged by Cook's distance as
+# being driven by a single outlier sample.
 n_na_cooks <- sum(is.na(res_deseq2$padj) & !is.na(res_deseq2$pvalue))
 cat(sprintf("DESeq2: %d genes have padj = NA due to Cook's outlier flagging (independentFiltering off)\n", n_na_cooks))
 
@@ -133,15 +164,15 @@ check_table(deseq2_tbl, "DESeq2")
 ## ================= 2) edgeR (quasi-likelihood) ===============================
 dge <- DGEList(counts = counts_mat, group = group)
 dge <- normLibSizes(dge)  # TMM
-dge <- estimateDisp(dge, design)
-fit <- glmQLFit(dge, design)
+dge <- estimateDisp(dge, design)          # gene-wise dispersions, shrunk toward a trend
+fit <- glmQLFit(dge, design)              # quasi-likelihood negative binomial GLM
 qlf <- glmQLFTest(fit, coef = 2)  # group effect (KO vs WT given design ~group)
-tt <- topTags(qlf, n = Inf, sort.by = "none")$table
+tt <- topTags(qlf, n = Inf, sort.by = "none")$table  # all genes, original order, BH FDR
 
 edger_tbl <- make_table(
   feature_id = rownames(tt),
   log2FC = tt$logFC,
-  stat = tt$F,
+  stat = tt$F,          # NOTE: F is unsigned (always >= 0); see 14_report_fixes.R
   pvalue = tt$PValue,
   padj = tt$FDR,
   method = "edgeR_QL"
@@ -153,9 +184,9 @@ check_table(edger_tbl, "edgeR_QL")
 ## ================= 3) limma-voom ==============================================
 dge_voom <- DGEList(counts = counts_mat, group = group)
 dge_voom <- normLibSizes(dge_voom)  # TMM factors feed into voom
-v <- voom(dge_voom, design)
-fit_voom <- lmFit(v, design)
-fit_voom <- eBayes(fit_voom)
+v <- voom(dge_voom, design)         # log-CPM + a precision weight per observation
+fit_voom <- lmFit(v, design)        # weighted linear model per gene
+fit_voom <- eBayes(fit_voom)        # moderated t: borrows variance info across genes
 tt_voom <- topTable(fit_voom, coef = 2, number = Inf, sort.by = "none")
 
 voom_tbl <- make_table(
@@ -171,6 +202,8 @@ plot_volcano(voom_tbl, "limma-voom", file.path(fig_dir, "rna_limma_voom_volcano.
 check_table(voom_tbl, "limma_voom")
 
 ## ================= 4) log2(CPM+1) Welch t-test + BH ===========================
+# The simplest baseline: an ordinary two-sample t-test per gene, using only
+# that gene's own 6 values (no information shared across genes).
 dge_cpm <- DGEList(counts = counts_mat, group = group)
 dge_cpm <- normLibSizes(dge_cpm)  # TMM-normalized library sizes
 log_cpm <- cpm(dge_cpm, log = TRUE, prior.count = 1)  # log2(CPM + prior)
@@ -178,6 +211,8 @@ log_cpm <- cpm(dge_cpm, log = TRUE, prior.count = 1)  # log2(CPM + prior)
 is_ko <- group == "KO"
 is_wt <- group == "WT"
 
+# apply(..., 1, ...) runs the function on every row (gene). A gene with
+# zero variance makes t.test() error, so it returns NA instead.
 welch_res <- apply(log_cpm, 1, function(x) {
   tt <- tryCatch(t.test(x[is_ko], x[is_wt], var.equal = FALSE), error = function(e) NULL)
   if (is.null(tt)) return(c(log2FC = NA_real_, stat = NA_real_, pvalue = NA_real_))
@@ -185,7 +220,7 @@ welch_res <- apply(log_cpm, 1, function(x) {
     stat = unname(tt$statistic),
     pvalue = tt$p.value)
 })
-welch_res <- t(welch_res)
+welch_res <- t(welch_res)  # apply() returns genes as columns; flip to rows
 welch_padj <- p.adjust(welch_res[, "pvalue"], method = "BH")
 
 welch_tbl <- make_table(
@@ -203,6 +238,8 @@ cat(sprintf("Welch t-test: %d genes significant at padj < %.2f (expect very few 
             sum(welch_padj < padj_cutoff, na.rm = TRUE), padj_cutoff))
 
 ## ---- direction check (Lcn2) -------------------------------------------------
+# Lcn2 is a well-known colitis marker that should be UP in IL-10 KO mice.
+# A negative log2FC here would mean the group labels are flipped somewhere.
 cat("\n==== Direction check (Lcn2) ====\n")
 all_tables <- list(DESeq2 = deseq2_tbl, edgeR_QL = edger_tbl, limma_voom = voom_tbl, Welch_t = welch_tbl)
 for (m in names(all_tables)) {
@@ -218,6 +255,7 @@ for (m in names(all_tables)) {
 }
 
 ## ---- reference table: padj < 0.05 & |log2FC| >= 1 --------------------------
+# Adds a TRUE/FALSE column for the stricter cutoff and saves a second copy.
 for (m in names(all_tables)) {
   tbl <- all_tables[[m]]
   tbl$sig_strict <- !is.na(tbl$padj) & tbl$padj < padj_cutoff & abs(tbl$log2FC) >= lfc_cutoff
@@ -238,11 +276,10 @@ cat(sprintf("PASS: all 4 RNA DE tables written to %s\n", de_dir))
 
 ## ---- hit-count sanity check vs paper's 635 DEGs (descriptive only) -----------
 # Li et al. 2025 (Sci Data, DOI 10.1038/s41597-025-05212-4) reports 635 DEGs
-# for this same IL10-KO vs WT colon cohort. Different pipeline/filters/
-# thresholds than the paper, so an exact match is not expected; this is a
-# rough sanity check, not a validation of "accuracy" (see 06_compare_real.R
-# and instructions.md -- hit count is never a measure of which method is
-# best; see 07_sim_rna.R for that).
+# for this same IL10-KO vs WT colon cohort. Our pipeline, filters and
+# thresholds differ from the paper's, so an exact match is not expected.
+# This is only a rough sanity check: the number of hits says nothing about
+# which method is most accurate (that is measured in 07, 11, 12 and 14).
 paper_deg_count <- 635
 our_deseq2_hits <- sum(deseq2_tbl$padj < padj_cutoff, na.rm = TRUE)
 cat(sprintf("\n==== DESeq2 hit count vs paper (Li et al. 2025) ====\nOur DESeq2: %d genes significant at padj < %.2f\nPaper:      %d DEGs\nRatio:      %.2fx\n",

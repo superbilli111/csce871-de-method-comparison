@@ -9,3 +9,6 @@ salmon_index/
 .Rhistory
 .RData
 .DS_Store
+
+# local editor settings
+.claude/

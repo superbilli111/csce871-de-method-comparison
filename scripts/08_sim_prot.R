@@ -1,15 +1,25 @@
-# 08_sim_prot.R
-# Protein simulation: per-protein mean/SD from real WT log2 LFQ,
-# variance depends on peptide count (fewer peptides -> higher variance),
-# intensity-dependent (MNAR) missingness. Measures sensitivity, precision,
-# observed FDR, AUC, calibration per method at n = 3, 5, 10 per group,
-# using the same wrapper logic as 05_prot_de.R.
+# =============================================================================
+# 08_sim_prot.R  --  proteomics simulation with known truth
+# -----------------------------------------------------------------------------
+# Same idea as 07_sim_rna.R, for log2 protein intensities:
+#   - per-protein mean and SD are estimated from the 3 real WT samples
+#   - the SD depends on peptide count (fewer peptides -> noisier protein),
+#     fitted as a straight line on the log-log scale
+#   - missing values depend on intensity (low-abundance proteins are missing
+#     more often), fitted with a logistic regression on the real data
+#   - 10% of proteins truly change by |log2FC| 0.5 to 2
+#   - n = 3, 5, 10 per group, 30 replicates, plus a null-only run
 #
-# MSstats needs feature-level (peptide) data; if that integration proves
-# unreliable we drop MSstats from this simulation and note it as a
-# limitation (per instructions.md), rather than faking it.
+# Methods: limma, DEqMS and Welch (same logic as 05_prot_de.R).
+# MSstats is NOT simulated: it needs peptide-level data, and simulating
+# realistic peptide-level data was out of scope for this project. This is
+# listed as a limitation in the report.
+#
+# Outputs: results/sim/protein_sim_{results,summary,null_check}.csv,
+#          figures/protein_sim_<metric>.pdf
 #
 # Run: Rscript scripts/08_sim_prot.R
+# =============================================================================
 
 ## ---- settings ---------------------------------------------------------
 filtered_path <- "data/processed/protein_lfq_filtered.csv"
@@ -24,7 +34,7 @@ lfc_range    <- c(0.5, 2)
 padj_cutoff  <- 0.05
 nominal_fdrs <- c(0.01, 0.05, 0.10)
 group_levels <- c("WT", "KO")
-include_msstats_sim <- FALSE  # per instructions.md: drop if not working reliably, document as limitation
+include_msstats_sim <- FALSE  # MSstats simulation not implemented (see header)
 
 suppressPackageStartupMessages({
   library(data.table)
@@ -52,11 +62,13 @@ peptide_counts_real <- filtered_dt$razor_unique_peptides
 
 protein_mean <- rowMeans(wt_log2, na.rm = TRUE)
 protein_sd <- apply(wt_log2, 1, sd, na.rm = TRUE)
+# Proteins with < 2 WT values have no SD; use the median SD for them.
 protein_sd[!is.finite(protein_sd) | protein_sd <= 0] <- median(protein_sd, na.rm = TRUE)
 
 n_proteins <- length(protein_mean)
 
 ## ---- fit variance ~ peptide count relationship --------------------------------
+# log(SD) = a + b * log(peptide count); b is expected to be negative.
 valid_pep <- !is.na(peptide_counts_real) & peptide_counts_real > 0 & is.finite(protein_sd)
 if (sum(valid_pep) > 10) {
   fit_var <- lm(log(protein_sd[valid_pep]) ~ log(peptide_counts_real[valid_pep]))
@@ -67,6 +79,8 @@ if (sum(valid_pep) > 10) {
 }
 
 ## ---- fit intensity-dependent missingness (logistic) ---------------------------
+# Every protein x sample cell is one observation: missing (1) or not (0).
+# For missing cells the protein's WT mean stands in for the unknown intensity.
 missing_mask_real <- is.na(as.matrix(filtered_dt[, samples$sample_id, with = FALSE]))
 intensity_all <- as.vector(as.matrix(filtered_dt[, samples$sample_id, with = FALSE]))
 missing_all <- as.vector(missing_mask_real)
@@ -80,17 +94,20 @@ missing_logit_fit <- tryCatch(
 overall_missing_rate <- mean(missing_all)
 cat(sprintf("Overall real missing rate: %.3f\n", overall_missing_rate))
 
+# Draw peptide counts for simulated proteins from the real distribution.
 sample_peptide_counts <- function(n) {
   pool <- peptide_counts_real[!is.na(peptide_counts_real) & peptide_counts_real > 0]
   if (length(pool) == 0) return(rep(3, n))
   sample(pool, n, replace = TRUE)
 }
 
+# Predicted SD for a given peptide count (from the log-log fit above).
 sim_sd_from_peptides <- function(pep_counts) {
   if (is.null(fit_var)) return(sample(protein_sd, length(pep_counts), replace = TRUE))
   exp(predict(fit_var, newdata = data.frame(peptide_counts_real = pep_counts)))
 }
 
+# TRUE = this value goes missing; low intensities are more likely to.
 simulate_missing <- function(intensity_vec) {
   if (is.null(missing_logit_fit)) {
     return(rbinom(length(intensity_vec), 1, overall_missing_rate) == 1)
@@ -105,6 +122,7 @@ simulate_dataset <- function(n_per_group, seed, pct_de_setting = pct_de) {
   n_total <- 2 * n_per_group
   group <- factor(rep(group_levels, each = n_per_group), levels = group_levels)
 
+  # Choose the truly changed proteins and their true log2 fold changes.
   n_de <- round(n_proteins * pct_de_setting)
   de_idx <- sample(seq_len(n_proteins), n_de)
   log2fc_true <- rep(0, n_proteins)
@@ -115,10 +133,12 @@ simulate_dataset <- function(n_per_group, seed, pct_de_setting = pct_de) {
   pep_counts <- sample_peptide_counts(n_proteins)
   sds <- sim_sd_from_peptides(pep_counts)
 
+  # True mean per protein x sample; KO samples of DE proteins are shifted.
   mean_mat <- matrix(protein_mean, nrow = n_proteins, ncol = n_total)
   ko_cols <- which(group == "KO")
   mean_mat[de_idx, ko_cols] <- mean_mat[de_idx, ko_cols] + log2fc_true[de_idx]
 
+  # Add normal noise with each protein's SD, then blank out missing values.
   noise <- matrix(rnorm(n_proteins * n_total, mean = 0, sd = rep(sds, n_total)), nrow = n_proteins)
   intensity_mat <- mean_mat + noise
 
@@ -138,6 +158,7 @@ run_limma <- function(log2_mat, group, peptide_counts) {
   fit <- lmFit(log2_mat, design)
   fit <- eBayes(fit)
   tt <- topTable(fit, coef = 2, number = Inf, sort.by = "none")
+  # The fit is also returned so DEqMS can build on it.
   list(table = data.table(feature_id = rownames(tt), pvalue = tt$P.Value, padj = tt$adj.P.Val), fit = fit)
 }
 
@@ -164,15 +185,17 @@ run_welch <- function(log2_mat, group, peptide_counts) {
   data.table(feature_id = rownames(log2_mat), pvalue = res, padj = padj)
 }
 
+# Each entry takes a simulated dataset `d` and returns feature_id/pvalue/padj.
 methods <- list(limma = function(d) run_limma(d$log2_mat, d$group, d$peptide_counts)$table,
                 DEqMS = function(d) run_deqms(d$log2_mat, d$group, d$peptide_counts),
                 Welch_t = function(d) run_welch(d$log2_mat, d$group, d$peptide_counts))
 
 if (include_msstats_sim) {
-  cat("NOTE: MSstats protein simulation requested but not implemented (feature-level peptide simulation not validated by the project deadline). Skipping per instructions.md fallback.\n")
+  cat("NOTE: MSstats protein simulation requested but not implemented (needs a peptide-level simulation). Skipping MSstats.\n")
 }
 
 ## ---- metrics (shared logic with 07_sim_rna.R, reimplemented) ------------------
+# See compute_metrics() in 07_sim_rna.R for a line-by-line explanation.
 zoo_mean <- function(x) (head(x, -1) + tail(x, -1)) / 2
 
 compute_metrics <- function(result_dt, truth_de_idx, feature_ids) {
@@ -185,17 +208,20 @@ compute_metrics <- function(result_dt, truth_de_idx, feature_ids) {
   truth <- unname(truth_lookup[result_dt$feature_id])
   stopifnot(!anyNA(truth))
 
+  # Confusion counts at padj < 0.05.
   called <- !is.na(result_dt$padj) & result_dt$padj < padj_cutoff
   tp <- sum(called & truth); fp <- sum(called & !truth); n_called <- sum(called)
   sensitivity <- tp / sum(truth)
   precision <- if (n_called > 0) tp / n_called else NA_real_
   observed_fdr <- if (n_called > 0) fp / n_called else 0
 
+  # Rank-sum (Mann-Whitney) AUC.
   pvals <- result_dt$pvalue; pvals[is.na(pvals)] <- 1
   ranks <- rank(-pvals)
   n_pos <- sum(truth); n_neg <- length(truth) - n_pos
   auc <- if (n_pos > 0 && n_neg > 0) (sum(ranks[truth]) - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg) else NA_real_
 
+  # Partial AUC over false positive rate <= 0.1.
   partial_auc <- NA_real_
   tryCatch({
     thresholds <- sort(unique(pvals))
@@ -208,6 +234,7 @@ compute_metrics <- function(result_dt, truth_de_idx, feature_ids) {
     if (sum(keep) >= 2) partial_auc <<- sum(diff(tpr_fpr[keep, "fpr"]) * zoo_mean(tpr_fpr[keep, "tpr"]))
   }, error = function(e) {})
 
+  # Observed FDR when calling at each nominal FDR level.
   calib <- sapply(nominal_fdrs, function(nf) {
     call <- !is.na(result_dt$padj) & result_dt$padj < nf
     if (sum(call) == 0) return(0)
@@ -226,7 +253,7 @@ null_check <- list()
 for (n_per_group in sample_sizes) {
   cat(sprintf("\n== Simulating n = %d per group ==\n", n_per_group))
   for (rep_i in seq_len(n_replicates)) {
-    seed <- 2000 * n_per_group + rep_i
+    seed <- 2000 * n_per_group + rep_i  # different seed range from 07_sim_rna.R
     sim <- simulate_dataset(n_per_group, seed)
     for (method_name in names(methods)) {
       res <- tryCatch(methods[[method_name]](sim), error = function(e) { cat(sprintf("WARN: %s failed at n=%d rep=%d: %s\n", method_name, n_per_group, rep_i, conditionMessage(e))); NULL })
@@ -236,6 +263,7 @@ for (n_per_group in sample_sizes) {
     }
   }
 
+  # Null-only dataset: every significant call is a false positive.
   sim_null <- simulate_dataset(n_per_group, seed = 998000 + n_per_group, pct_de_setting = 0)
   for (method_name in names(methods)) {
     res <- tryCatch(methods[[method_name]](sim_null), error = function(e) NULL)
@@ -246,6 +274,7 @@ for (n_per_group in sample_sizes) {
   }
 }
 
+# Convert the character columns produced by c() back to numbers.
 results_dt <- rbindlist(all_results)
 numeric_cols <- c("n_per_group", "replicate", "seed", "sensitivity", "precision", "observed_fdr",
                    "auc", "partial_auc", "n_called", paste0("obs_fdr_at_", nominal_fdrs))
@@ -255,6 +284,7 @@ fwrite(results_dt, file.path(sim_dir, "protein_sim_results.csv"))
 null_dt <- rbindlist(null_check)
 fwrite(null_dt, file.path(sim_dir, "protein_sim_null_check.csv"))
 
+# Mean and SD of every metric over the 30 replicates.
 summary_dt <- results_dt[, .(
   sensitivity_mean = mean(sensitivity, na.rm = TRUE), sensitivity_sd = sd(sensitivity, na.rm = TRUE),
   precision_mean = mean(precision, na.rm = TRUE), precision_sd = sd(precision, na.rm = TRUE),
@@ -264,6 +294,7 @@ summary_dt <- results_dt[, .(
 ), by = .(method, n_per_group)]
 fwrite(summary_dt, file.path(sim_dir, "protein_sim_summary.csv"))
 
+# One plot per metric: mean +/- SD vs sample size, one line per method.
 for (metric in c("sensitivity", "precision", "observed_fdr", "auc")) {
   mean_col <- paste0(metric, "_mean"); sd_col <- paste0(metric, "_sd")
   p <- ggplot(summary_dt, aes(x = n_per_group, y = .data[[mean_col]], color = method)) +
@@ -282,4 +313,4 @@ for (i in seq_len(nrow(null_dt))) {
               if (row$fp_rate <= 0.07) "PASS" else "WARN", row$method, row$n_per_group, row$fp_rate))
 }
 cat(sprintf("PASS: wrote %d simulation result rows to %s\n", nrow(results_dt), file.path(sim_dir, "protein_sim_results.csv")))
-cat("LIMITATION: MSstats is not included in the protein simulation (feature-level peptide simulation not implemented); report this in Discussion.\n")
+cat("LIMITATION: MSstats is not included in the protein simulation (feature-level peptide simulation not implemented).\n")

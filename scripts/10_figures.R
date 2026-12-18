@@ -1,9 +1,17 @@
-# 10_figures.R
-# Final report figures: simulation metrics (primary answer to "which is
-# best"), then real-data tradeoffs, then pathways. Reuses the CSVs written
-# by earlier scripts; does not recompute anything.
+# =============================================================================
+# 10_figures.R  --  summary figures for the report
+# -----------------------------------------------------------------------------
+# Only reads CSVs written by earlier scripts; nothing is recomputed.
+#   1. Simulation metrics vs sample size, RNA and protein side by side
+#   2. Hit counts per method on the real IL-10 data
+#   3. RNA vs protein log2FC scatter
+#   4. Mean gene-level vs pathway-level Jaccard
+#
+# All files are written to figures/ with a "report_" prefix.
+# (Any figure whose input CSV is missing is skipped with a warning.)
 #
 # Run: Rscript scripts/10_figures.R
+# =============================================================================
 
 ## ---- settings ---------------------------------------------------------
 sim_dir <- "results/sim"
@@ -28,6 +36,7 @@ plot_combined_metric <- function(metric) {
     cat(sprintf("WARN: simulation summary files not found, skipping combined %s figure\n", metric))
     return(invisible(NULL))
   }
+  # Stack both tables with an "omics" label, then facet by it.
   rna <- fread(rna_path); rna$omics <- "RNA"
   prot <- fread(prot_path); prot$omics <- "Protein"
   combined <- rbindlist(list(rna, prot), fill = TRUE)
@@ -56,6 +65,7 @@ plot_hits(file.path(de_dir, "rna_hit_counts.csv"), "RNA")
 plot_hits(file.path(de_dir, "protein_hit_counts.csv"), "Protein")
 
 ## ---- 3) RNA vs protein log2FC scatter -----------------------------------------
+# One point per gene measured in both layers; red line = linear fit.
 rp_path <- file.path(de_dir, "rna_vs_protein_logfc.csv")
 if (file.exists(rp_path)) {
   rp <- fread(rp_path)

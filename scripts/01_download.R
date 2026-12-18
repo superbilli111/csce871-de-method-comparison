@@ -1,16 +1,25 @@
-# 01_download.R
-# Fetch the RNA-seq gene count matrix from GEO (GSE264294) via GEOquery.
-# The MaxQuant protein files (proteinGroups.txt, evidence.txt) from
-# PXD051806 / iProX IPX0008667000 cannot be fetched programmatically
-# (iProX has no stable REST/FTP API for scripted download); the user must
-# download `Database_search_result.rar`, extract it, and place
-# proteinGroups.txt and evidence.txt in data/raw/ before running later
-# scripts. This script checks for their presence and WARNs if missing.
+# =============================================================================
+# 01_download.R  --  fetch the GEO files and check for the MaxQuant files
+# -----------------------------------------------------------------------------
+# RNA:     downloads the supplementary files of GEO series GSE264294 with
+#          GEOquery. NOTE: GEO only provides FPKM values for this study, which
+#          count-based methods (DESeq2, edgeR) cannot use. The counts actually
+#          used in the analysis are made from the raw FASTQ files with Salmon
+#          (02b_rna_salmon.slurm) and tximport (02c_tximport.R).
+#
+# Protein: the MaxQuant output (proteinGroups.txt, evidence.txt) for
+#          PXD051806 / iProX IPX0008667000 must be downloaded by hand because
+#          iProX has no stable API for scripted downloads:
+#            1. Download "Database_search_result.rar" (NOT Original_data.rar)
+#            2. Extract it
+#            3. Copy proteinGroups.txt and evidence.txt into data/raw/
+#          This script only checks that those two files are present.
 #
 # Run: Rscript scripts/01_download.R
+# =============================================================================
 
 ## ---- settings ---------------------------------------------------------
-geo_acc      <- "GSE264294"
+geo_acc      <- "GSE264294"                       # GEO series of the IL-10 study
 raw_dir      <- "data/raw"
 geo_dir      <- file.path(raw_dir, "geo")
 counts_out   <- file.path(raw_dir, "rna_counts.csv")
@@ -26,6 +35,8 @@ if (!dir.exists(raw_dir)) dir.create(raw_dir, recursive = TRUE)
 if (!dir.exists(geo_dir)) dir.create(geo_dir, recursive = TRUE)
 
 ## ---- fetch GEO supplementary files --------------------------------------
+# A failed download (e.g. no internet) only prints a warning instead of
+# stopping, so the protein-file check below still runs.
 cat(sprintf("Fetching supplementary files for %s ...\n", geo_acc))
 supp_files <- tryCatch(
   getGEOSuppFiles(geo_acc, baseDir = geo_dir, makeDirectory = TRUE),
@@ -35,6 +46,7 @@ supp_files <- tryCatch(
   }
 )
 
+# List whatever ended up in data/raw/geo/GSE264294/.
 supp_dir <- file.path(geo_dir, geo_acc)
 supp_listing <- if (dir.exists(supp_dir)) list.files(supp_dir, full.names = TRUE) else character(0)
 
@@ -52,6 +64,7 @@ if (length(supp_listing) == 0) {
   # first and WARN so the user can confirm manually.
   count_candidates <- supp_listing[grepl("count", basename(supp_listing), ignore.case = TRUE)]
   if (length(count_candidates) == 0) {
+    # Expected for GSE264294: it only has an FPKM file (see header above).
     cat("WARN: could not auto-identify a count-matrix file by name. Inspect the files above manually.\n")
   } else {
     if (length(count_candidates) > 1) {
@@ -80,6 +93,7 @@ protein_groups_present <- file.exists(protein_groups_path)
 evidence_present       <- file.exists(evidence_path)
 
 if (!protein_groups_present || !evidence_present) {
+  # Print step-by-step instructions for the manual download.
   cat(sprintf(
     paste0(
       "WARN: MaxQuant files not found in %s.\n",

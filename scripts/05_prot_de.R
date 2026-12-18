@@ -1,13 +1,25 @@
-# 05_prot_de.R
-# Run all 4 protein differential expression methods on the same filtered
-# log2 LFQ matrix from 04_prot_prep.R: MSstats, DEqMS, limma, and Welch
-# t-test + BH. Same columns, same thresholds, same factor levels as RNA.
+# =============================================================================
+# 05_prot_de.R  --  run the 4 proteomics differential expression methods
+# -----------------------------------------------------------------------------
+# Methods
+#   1. limma         moderated t-test on log2 LFQ intensities
+#   2. DEqMS         limma + a variance prior that depends on peptide count
+#                    (proteins seen with more peptides have more reliable
+#                    intensities)
+#   3. Welch t-test  per-protein t-test, BH correction
+#   4. MSstats       starts from peptide-level evidence.txt, does its own
+#                    summarization and imputes censored (missing) values
 #
-# MSstats needs its own feature-level processing (raw evidence.txt), so
-# after running it we report the intersection of proteins tested by every
-# method (fairness rule 1).
+# limma, DEqMS and Welch use the same filtered matrix from 04_prot_prep.R.
+# MSstats does its own feature-level processing from the raw evidence.txt,
+# so after running it we report the intersection of proteins tested by
+# every method. Same columns, thresholds and factor levels as the RNA side.
+#
+# Outputs: results/de/protein_<method>.csv (+ _with_strict_sig.csv) and
+#          figures/protein_<method>_volcano.pdf
 #
 # Run: Rscript scripts/05_prot_de.R
+# =============================================================================
 
 ## ---- settings ---------------------------------------------------------
 set.seed(1)
@@ -20,7 +32,7 @@ evidence_path       <- "data/raw/evidence.txt"
 de_dir          <- "results/de"
 fig_dir         <- "figures"
 
-group_levels <- c("WT", "KO")
+group_levels <- c("WT", "KO")  # WT first; log2FC = KO - WT
 padj_cutoff  <- 0.05
 lfc_cutoff   <- 1
 
@@ -43,15 +55,16 @@ id_map <- fread(id_map_path)
 samples <- fread(samples_path)
 samples <- samples[group %in% group_levels]
 group <- factor(samples$group, levels = group_levels)
-design <- model.matrix(~group)
+design <- model.matrix(~group)  # column 2 = KO vs WT effect
 
 feature_id <- filtered_dt$feature_id
-peptide_counts <- filtered_dt$razor_unique_peptides
+peptide_counts <- filtered_dt$razor_unique_peptides  # DEqMS covariate
 log2_mat <- as.matrix(filtered_dt[, samples$sample_id, with = FALSE])
 rownames(log2_mat) <- feature_id
 
 symbol_lookup <- setNames(id_map$gene_symbol, id_map$feature_id)
 
+# Same volcano plot as 03_rna_de.R, titled "Protein".
 plot_volcano <- function(de_table, method_name, out_path) {
   de_table$sig <- with(de_table, !is.na(padj) & padj < padj_cutoff & abs(log2FC) >= lfc_cutoff)
   p <- ggplot(de_table, aes(log2FC, -log10(pvalue), color = sig)) +
@@ -65,6 +78,7 @@ plot_volcano <- function(de_table, method_name, out_path) {
   ggsave(out_path, p, width = 6, height = 5)
 }
 
+# Shared output format (same columns as the RNA tables).
 make_table <- function(feature_id, log2FC, stat, pvalue, padj, method) {
   data.table(
     feature_id = feature_id,
@@ -78,6 +92,7 @@ make_table <- function(feature_id, log2FC, stat, pvalue, padj, method) {
   )
 }
 
+# Column check + p-value histogram shape check (see 03_rna_de.R).
 check_table <- function(tbl, method_name) {
   required_cols <- c("feature_id", "gene_symbol", "log2FC", "stat", "pvalue", "padj", "method", "omics")
   ok_cols <- all(required_cols %in% names(tbl))
@@ -90,8 +105,9 @@ check_table <- function(tbl, method_name) {
 }
 
 ## ================= 1) Plain limma =============================================
+# lmFit handles missing values gene by gene (it fits with the values present).
 fit_limma <- lmFit(log2_mat, design)
-fit_limma <- eBayes(fit_limma)
+fit_limma <- eBayes(fit_limma)  # moderated t-statistics
 tt_limma <- topTable(fit_limma, coef = 2, number = Inf, sort.by = "none")
 
 limma_tbl <- make_table(
@@ -107,23 +123,26 @@ plot_volcano(limma_tbl, "limma", file.path(fig_dir, "protein_limma_volcano.pdf")
 check_table(limma_tbl, "limma")
 
 ## ================= 2) DEqMS (limma + peptide-count prior) =====================
+# DEqMS reuses the limma fit and replaces the single variance prior with one
+# that depends on how many peptides each protein was quantified from.
 if (all(is.na(peptide_counts))) {
   cat("WARN: no peptide counts available, skipping DEqMS.\n")
   deqms_tbl <- NULL
 } else {
   fit_deqms <- fit_limma
-  fit_deqms$count <- peptide_counts
+  fit_deqms$count <- peptide_counts  # DEqMS reads the covariate from $count
   fit_deqms <- tryCatch(spectraCounteBayes(fit_deqms),
                          error = function(e) { cat(sprintf("WARN: spectraCounteBayes failed: %s\n", conditionMessage(e))); NULL })
   if (is.null(fit_deqms)) {
     deqms_tbl <- NULL
   } else {
+    # outputResult() re-sorts rows, so IDs are taken from its own row names.
     deqms_res <- outputResult(fit_deqms, coef_col = 2)
     deqms_tbl <- make_table(
       feature_id = rownames(deqms_res),
       log2FC = deqms_res$logFC,
       stat = deqms_res$t,
-      pvalue = deqms_res$sca.P.Value,
+      pvalue = deqms_res$sca.P.Value,   # "sca." = DEqMS spectra-count-adjusted values
       padj = deqms_res$sca.adj.pval,
       method = "DEqMS"
     )
@@ -137,6 +156,8 @@ if (all(is.na(peptide_counts))) {
 is_ko <- group == "KO"
 is_wt <- group == "WT"
 
+# For each protein: drop missing values, require >= 2 values per group
+# (a t-test needs at least 2 to estimate a variance), then test.
 welch_res <- apply(log2_mat, 1, function(x) {
   xk <- x[is_ko][!is.na(x[is_ko])]
   xw <- x[is_wt][!is.na(x[is_wt])]
@@ -169,12 +190,12 @@ if (!file.exists(evidence_path) || !file.exists(protein_groups_path)) {
 } else {
   suppressPackageStartupMessages(library(MSstats))
 
-  evidence <- fread(evidence_path)
+  evidence <- fread(evidence_path)            # peptide-level MaxQuant output
   proteinGroups <- fread(protein_groups_path)
 
   # Annotation: Raw.file, Condition, BioReplicate. Built from samples.csv's
-  # protein_raw_file column, which must be filled in (fairness: no invented
-  # metadata). Stop here if it still contains placeholder TODOs.
+  # protein_raw_file column, which must be filled in with the real MaxQuant
+  # raw file names. Skip MSstats if it still contains TODO placeholders.
   if (any(grepl("TODO", samples$protein_raw_file))) {
     cat("WARN: samples.csv protein_raw_file column still has TODO placeholders -- skipping MSstats until it is filled in from the MaxQuant experimental design.\n")
   } else {
@@ -184,6 +205,7 @@ if (!file.exists(evidence_path) || !file.exists(protein_groups_path)) {
       BioReplicate = samples$mouse_id
     )
 
+    # Convert MaxQuant output into MSstats' long peptide-level format.
     msstats_input <- tryCatch(
       MaxQtoMSstatsFormat(evidence = evidence, annotation = annotation,
                            proteinGroups = proteinGroups),
@@ -191,7 +213,11 @@ if (!file.exists(evidence_path) || !file.exists(protein_groups_path)) {
     )
 
     if (!is.null(msstats_input)) {
+      # TMP = Tukey's median polish: summarizes peptides into one protein
+      # value per run. censoredInt = "0": zeros are treated as censored
+      # (below detection) and imputed.
       processed <- dataProcess(msstats_input, summaryMethod = "TMP", censoredInt = "0")
+      # Contrast KO - WT: -1 for WT, +1 for KO (columns follow group_levels).
       contrast_matrix <- matrix(c(-1, 1), nrow = 1, dimnames = list("KO_vs_WT", group_levels))
       comparison <- groupComparison(contrast.matrix = contrast_matrix, data = processed)
       res <- comparison$ComparisonResult
@@ -213,6 +239,7 @@ if (!file.exists(evidence_path) || !file.exists(protein_groups_path)) {
 }
 
 ## ---- intersection of proteins tested by every method ------------------------
+# Filter(Negate(is.null), ...) drops any method that was skipped above.
 all_tables <- Filter(Negate(is.null), list(limma = limma_tbl, DEqMS = deqms_tbl, Welch_t = welch_tbl, MSstats = msstats_tbl))
 feature_sets <- lapply(all_tables, function(tbl) unique(tbl$feature_id))
 common_features <- Reduce(intersect, feature_sets)
@@ -225,6 +252,7 @@ for (m in names(feature_sets)) {
 }
 
 ## ---- direction check (a strong marker, if present) --------------------------
+# The first colitis marker found should have a positive log2FC (up in KO).
 cat("\n==== Direction check ====\n")
 for (m in names(all_tables)) {
   tbl <- all_tables[[m]]

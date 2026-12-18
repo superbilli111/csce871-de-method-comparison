@@ -1,22 +1,26 @@
-# 12_bench_rna.R
-# External benchmark for the RNA DE methods using the Schurch et al. (2016)
-# yeast WT vs snf2-knockout RNA-seq dataset (schurch16_se.rds: 7126 genes x
-# 86 samples, 44 knockout / 42 wildtype). This file already looks like the
-# QC'd/clean set the authors distribute (86 of the original ~96 libraries),
-# so we do NOT drop any further replicates here.
+# =============================================================================
+# 12_bench_rna.R  --  RNA benchmark on the 48-replicate yeast study (Schurch)
+# -----------------------------------------------------------------------------
+# Dataset: Schurch et al. (2016) yeast wild type vs snf2 knockout RNA-seq
+# (schurch16_se.rds: 7126 genes x 86 samples, 44 knockout / 42 wildtype).
+# This file already looks like the QC'd/clean set the authors distribute
+# (86 of the original ~96 libraries), so we do NOT drop any further
+# replicates here.
 #
-# No independently known ground truth for this dataset (unlike
-# 11_bench_prot.R's E. coli spike-in), so instead we score every method's
-# small-n (n=3,5,10) calls against a CONSENSUS reference built from ALL 86
-# samples: genes with padj < 0.05 in BOTH DESeq2 and edgeR-QL on the full
-# dataset. This tells us how well each method's small-n calls agree with
-# the best-powered large-n answer.
+# There is no independently known truth (unlike the E. coli spike-in in
+# 11_bench_prot.R). Instead, a high-confidence REFERENCE is built from all
+# 86 samples: genes with padj < 0.05 in BOTH DESeq2 and edgeR-QL. Each
+# method is then run on small random subsamples (n = 3, 5, 10 per group,
+# 10 subsamples each) and its calls are scored against that reference.
+# This shows how well small-n calls agree with the well-powered answer.
 #
-# Reuses the SAME wrapper logic / fairness rules as 02_rna_prep.R and
-# 03_rna_de.R (same filterByExpr shared filter -- applied fresh inside each
-# subsample, same padj < 0.05, same BH, same explicit factor levels),
-# applied to random subsamples of size n per group drawn (fixed seed per
-# replicate) from the full 44 KO / 42 WT set.
+# NOTE: 14_report_fixes.R (section E) repeats this with a STRICTER
+# reference (also |log2FC| >= 1, plus an explicit "true null" set), which
+# is the version used in the report.
+#
+# Same rules as 02_rna_prep.R / 03_rna_de.R: filterByExpr shared filter
+# (applied fresh inside each subsample), padj < 0.05, BH, and explicit
+# factor levels.
 #
 # Input (already placed locally):
 #   data/raw/bench_rna/schurch16_se.rds -- SummarizedExperiment,
@@ -29,6 +33,7 @@
 #   results/bench/rna_bench_metrics.csv     -- summarized (mean/SD over replicates)
 #
 # Run: Rscript scripts/12_bench_rna.R
+# =============================================================================
 
 ## ---- settings ---------------------------------------------------------
 set.seed(1)
@@ -36,8 +41,8 @@ set.seed(1)
 se_path      <- "data/raw/bench_rna/schurch16_se.rds"
 out_dir      <- "results/bench"
 group_levels <- c("wildtype", "knockout")  # explicit factor levels; log2FC = knockout - wildtype
-n_per_group_grid <- c(3, 5, 10)
-n_replicates <- 10
+n_per_group_grid <- c(3, 5, 10)            # subsample sizes per group
+n_replicates <- 10                         # random subsamples per size
 padj_cutoff  <- 0.05
 consensus_padj_cutoff <- 0.05
 
@@ -58,8 +63,8 @@ if (!file.exists(se_path)) {
 
 ## ---- load -----------------------------------------------------------------
 se <- readRDS(se_path)
-counts_mat_full <- assay(se, "counts")
-condition <- colData(se)$condition
+counts_mat_full <- assay(se, "counts")   # genes x 86 samples
+condition <- colData(se)$condition       # "wildtype" / "knockout" per sample
 stopifnot(all(condition %in% group_levels))
 
 n_wt_full <- sum(condition == "wildtype")
@@ -68,6 +73,7 @@ cat(sprintf("Loaded Schurch et al. dataset: %d genes x %d samples (%d wildtype, 
             nrow(counts_mat_full), ncol(counts_mat_full), n_wt_full, n_ko_full))
 cat("NOTE: schurch16_se.rds (86 samples) already looks like the authors' QC'd/clean set (of the original ~96 libraries) -- not dropping any further replicates here.\n")
 
+# DESeq2 and edgeR need integer counts.
 is_integer_like <- all(counts_mat_full == round(counts_mat_full))
 if (!is_integer_like) stop("WARN: Schurch bench counts are not all integers -- check input.")
 
@@ -82,10 +88,12 @@ cat(sprintf("Full-data shared filter (filterByExpr): kept %d / %d genes\n", sum(
 
 design_full <- model.matrix(~group_full)
 
+# DESeq2 on all 86 samples.
 dds_full <- DESeqDataSetFromMatrix(counts_filtered_full, DataFrame(group = group_full), design = ~group)
 dds_full <- DESeq(dds_full)
 res_deseq2_full <- results(dds_full, contrast = c("group", "knockout", "wildtype"), independentFiltering = FALSE)
 
+# edgeR quasi-likelihood on all 86 samples.
 dge_full <- DGEList(counts = counts_filtered_full, group = group_full)
 dge_full <- normLibSizes(dge_full)
 dge_full <- estimateDisp(dge_full, design_full)
@@ -93,10 +101,12 @@ fit_full <- glmQLFit(dge_full, design_full)
 qlf_full <- glmQLFTest(fit_full, coef = 2)
 tt_full <- topTags(qlf_full, n = Inf, sort.by = "none")$table
 
+# Reference "true DE" set = significant in BOTH methods.
 deseq2_sig_full <- rownames(res_deseq2_full)[!is.na(res_deseq2_full$padj) & res_deseq2_full$padj < consensus_padj_cutoff]
 edger_sig_full <- rownames(tt_full)[!is.na(tt_full$FDR) & tt_full$FDR < consensus_padj_cutoff]
 consensus_sig <- intersect(deseq2_sig_full, edger_sig_full)
 
+# match() lines up each method's rows with the filtered gene order.
 consensus_dt <- data.table(
   feature_id = rownames(counts_filtered_full),
   padj_deseq2_full = res_deseq2_full$padj[match(rownames(counts_filtered_full), rownames(res_deseq2_full))],
@@ -111,6 +121,7 @@ cat(sprintf("Full-data consensus reference (DESeq2 AND edgeR-QL both padj < %.2f
 shared_features_full <- rownames(counts_filtered_full)  # universe used for the consensus itself
 
 ## ---- same method wrappers as 03_rna_de.R (minimal re-implementation) ----------
+# Each returns feature_id, pvalue, padj for one subsample.
 run_deseq2 <- function(mat, group) {
   dds <- DESeqDataSetFromMatrix(mat, DataFrame(group = group), design = ~group)
   dds <- suppressMessages(DESeq(dds, quiet = TRUE))
@@ -147,6 +158,7 @@ run_welch <- function(mat, group) {
 }
 
 ## ---- metrics (matched by feature_id, not row position) ------------------------
+# Every gene not in the reference DE set counts as "not DE" here.
 compute_metrics <- function(tbl, truth_lookup) {
   truth_vec <- unname(truth_lookup[tbl$feature_id])
   truth_vec[is.na(truth_vec)] <- FALSE  # genes dropped from the full-data consensus universe entirely count as not-true
@@ -173,6 +185,7 @@ for (n in n_per_group_grid) {
     next
   }
   for (rep_i in seq_len(n_replicates)) {
+    # Pick n wild-type and n knockout samples at random (reproducible seed).
     seed <- 1000 * n + rep_i
     set.seed(seed)
     sub_wt <- sample(wt_ids, n)
@@ -182,13 +195,13 @@ for (n in n_per_group_grid) {
     sub_design <- model.matrix(~sub_group)
 
     mat <- counts_mat_full[, sub_samples, drop = FALSE]
-    # Shared filter applied fresh inside each subsample (fairness rule: same
-    # input feature set for all 4 methods within a given replicate, but the
-    # filter itself is allowed to vary across replicates/sample sizes since
-    # that is how filterByExpr is meant to be used in practice).
+    # The shared filter is applied fresh inside each subsample: all 4 methods
+    # get the same genes within a replicate, but the gene set may differ
+    # between replicates and sample sizes, as it would in a real study.
     keep <- filterByExpr(mat, group = sub_group)
     mat_f <- mat[keep, , drop = FALSE]
 
+    # Run all 4 methods; a failure gives NULL and is skipped below.
     methods_out <- list(
       DESeq2 = tryCatch(run_deseq2(mat_f, sub_group), error = function(e) NULL),
       edgeR_QL = tryCatch(run_edger_ql(mat_f, sub_group, sub_design), error = function(e) NULL),
@@ -208,6 +221,7 @@ for (n in n_per_group_grid) {
 detail_dt <- rbindlist(detail_list, fill = TRUE)
 fwrite(detail_dt, file.path(out_dir, "rna_bench_detail.csv"))
 
+# Mean and SD over the 10 subsamples, per method and sample size.
 summary_dt <- detail_dt[, .(
   sensitivity_mean = mean(sensitivity, na.rm = TRUE), sensitivity_sd = sd(sensitivity, na.rm = TRUE),
   precision_mean = mean(precision, na.rm = TRUE), precision_sd = sd(precision, na.rm = TRUE),

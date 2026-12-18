@@ -1,11 +1,29 @@
-# 07_sim_rna.R
-# RNA simulation: known DE truth, measure sensitivity/precision/observed
-# FDR/AUC/calibration per method at n = 3, 5, 10 per group. Parameters
-# (gene-wise mean, dispersion, library sizes) estimated from the real WT
-# samples. Runs every method through the same wrapper functions used for
-# real data (03_rna_de.R logic, refactored into functions here).
+# =============================================================================
+# 07_sim_rna.R  --  RNA-seq simulation with known truth
+# -----------------------------------------------------------------------------
+# Idea: generate fake count data that looks like the real IL-10 wild-type
+# mice, but where WE choose which genes change. Then each method's calls can
+# be scored as right or wrong.
+#
+# How a dataset is simulated
+#   - gene-wise mean, dispersion and library sizes are estimated from the
+#     3 real WT samples (edgeR)
+#   - 10% of genes are made "truly DE" with |log2FC| drawn uniformly from
+#     0.5 to 2 and a random sign; the rest are unchanged
+#   - counts are drawn from a negative binomial distribution
+#   - n = 3, 5 and 10 mice per group, 30 replicate datasets each
+#   - one extra "null" dataset per n with no DE genes at all, to check the
+#     false positive rate
+#
+# Metrics per method (padj < 0.05): sensitivity, precision, observed FDR,
+# AUC, partial AUC (FPR <= 0.1), and observed FDR at nominal 1/5/10%.
+# The method code is the same as 03_rna_de.R, wrapped in functions.
+#
+# Outputs: results/sim/rna_sim_{results,summary,null_check}.csv,
+#          figures/rna_sim_<metric>.pdf
 #
 # Run: Rscript scripts/07_sim_rna.R
+# =============================================================================
 
 ## ---- settings ---------------------------------------------------------
 filtered_counts_path <- "data/processed/rna_counts_filtered.csv"
@@ -13,12 +31,12 @@ samples_path         <- "data/metadata/samples.csv"
 sim_dir              <- "results/sim"
 fig_dir              <- "figures"
 
-sample_sizes   <- c(3, 5, 10)
-n_replicates   <- 30
-pct_de         <- 0.10
+sample_sizes   <- c(3, 5, 10)            # mice per group
+n_replicates   <- 30                     # simulated datasets per sample size
+pct_de         <- 0.10                   # fraction of genes that truly change
 lfc_range      <- c(0.5, 2)     # uniform magnitude, random sign
 padj_cutoff    <- 0.05
-nominal_fdrs   <- c(0.01, 0.05, 0.10)
+nominal_fdrs   <- c(0.01, 0.05, 0.10)    # for the FDR calibration check
 group_levels   <- c("WT", "KO")
 
 suppressPackageStartupMessages({
@@ -45,11 +63,14 @@ stopifnot(all(wt_cols %in% names(counts_dt)))
 wt_counts <- as.matrix(counts_dt[, ..wt_cols])
 rownames(wt_counts) <- counts_dt$feature_id
 
+# Fit edgeR on the WT samples alone (intercept-only design, ~1) to get a
+# dispersion for every gene.
 dge_wt <- DGEList(counts = wt_counts)
 dge_wt <- normLibSizes(dge_wt)
 dummy_group <- factor(rep("WT", ncol(wt_counts)))
 dge_wt <- estimateDisp(dge_wt, model.matrix(~1, data = data.frame(dummy_group)))
 
+# Mean count per gene at the average library size (CPM * mean lib size / 1e6).
 gene_mean <- rowMeans(cpm(dge_wt, normalized.lib.sizes = TRUE)) * mean(dge_wt$samples$lib.size) / 1e6
 gene_disp <- dge_wt$tagwise.dispersion
 names(gene_disp) <- rownames(wt_counts)
@@ -58,6 +79,7 @@ real_lib_sizes <- dge_wt$samples$lib.size
 n_genes <- length(gene_mean)
 
 ## ---- simulate one dataset -----------------------------------------------------
+# Returns the simulated counts, the group labels and which genes are truly DE.
 simulate_dataset <- function(n_per_group, seed, pct_de_setting = pct_de) {
   set.seed(seed)
   n_total <- 2 * n_per_group
@@ -66,6 +88,7 @@ simulate_dataset <- function(n_per_group, seed, pct_de_setting = pct_de) {
   lib_sizes <- sample(real_lib_sizes, n_total, replace = TRUE) *
     runif(n_total, 0.9, 1.1)  # vary library sizes around real ones
 
+  # Choose the truly DE genes and their true log2 fold changes.
   n_de <- round(n_genes * pct_de_setting)
   de_idx <- sample(seq_len(n_genes), n_de)
   log2fc_true <- rep(0, n_genes)
@@ -73,6 +96,8 @@ simulate_dataset <- function(n_per_group, seed, pct_de_setting = pct_de) {
   signs <- sample(c(-1, 1), n_de, replace = TRUE)
   log2fc_true[de_idx] <- mags * signs
 
+  # Expected count for every gene x sample: base mean, times the fold
+  # change in KO samples for DE genes, scaled by that sample's library size.
   mu_base <- gene_mean
   mu_mat <- matrix(mu_base, nrow = n_genes, ncol = n_total)
   fc_mult <- matrix(1, nrow = n_genes, ncol = n_total)
@@ -81,9 +106,12 @@ simulate_dataset <- function(n_per_group, seed, pct_de_setting = pct_de) {
   mu_mat <- mu_mat * fc_mult
   mu_mat <- sweep(mu_mat, 2, lib_sizes / mean(real_lib_sizes), FUN = "*")
 
+  # rnbinom's "size" parameter is 1 / dispersion.
   size_param <- 1 / gene_disp
   size_param[!is.finite(size_param) | size_param <= 0] <- 100  # fallback for genes with ~0 dispersion
 
+  # Draw all counts at once; values fill the matrix column by column, which
+  # is why size_param is repeated once per sample.
   counts_sim <- matrix(
     rnbinom(n_genes * n_total, mu = as.vector(mu_mat), size = rep(size_param, n_total)),
     nrow = n_genes, ncol = n_total
@@ -95,6 +123,9 @@ simulate_dataset <- function(n_per_group, seed, pct_de_setting = pct_de) {
 }
 
 ## ---- wrapper functions (same as 03_rna_de.R, reused here) ---------------------
+# Each takes counts + group and returns feature_id, pvalue, padj.
+# (DESeq2 is given a plain count matrix here because simulated data has no
+# transcript-length information.)
 run_deseq2 <- function(counts, group) {
   dds <- DESeqDataSetFromMatrix(countData = round(counts), colData = DataFrame(group = group), design = ~group)
   dds <- suppressMessages(DESeq(dds, quiet = TRUE))
@@ -137,6 +168,7 @@ run_welch <- function(counts, group) {
   data.table(feature_id = rownames(log_cpm), pvalue = res, padj = padj)
 }
 
+# Named list so the loop below can call every method the same way.
 methods <- list(DESeq2 = run_deseq2, edgeR_QL = run_edger_ql, limma_voom = run_limma_voom, Welch_t = run_welch)
 
 ## ---- metrics -------------------------------------------------------------------
@@ -144,25 +176,29 @@ methods <- list(DESeq2 = run_deseq2, edgeR_QL = run_edger_ql, limma_voom = run_l
 # methods (notably DEqMS's outputResult()) re-sort their output table, so a
 # positional truth vector would silently misalign with the p-values.
 compute_metrics <- function(result_dt, truth_de_idx, feature_ids) {
+  # TRUE/FALSE "is this gene truly DE?" lined up with result_dt's rows.
   truth_lookup <- setNames(rep(FALSE, length(feature_ids)), feature_ids)
   truth_lookup[feature_ids[truth_de_idx]] <- TRUE
   truth <- unname(truth_lookup[result_dt$feature_id])
   stopifnot(!anyNA(truth))
 
+  # Confusion counts at padj < 0.05.
   called <- !is.na(result_dt$padj) & result_dt$padj < padj_cutoff
-  tp <- sum(called & truth)
-  fp <- sum(called & !truth)
+  tp <- sum(called & truth)          # true positives
+  fp <- sum(called & !truth)         # false positives
   n_called <- sum(called)
-  sensitivity <- tp / sum(truth)
-  precision <- if (n_called > 0) tp / n_called else NA_real_
-  observed_fdr <- if (n_called > 0) fp / n_called else 0
+  sensitivity <- tp / sum(truth)                                 # share of true DE genes found
+  precision <- if (n_called > 0) tp / n_called else NA_real_     # share of calls that are right
+  observed_fdr <- if (n_called > 0) fp / n_called else 0         # share of calls that are wrong
 
   # threshold-free AUC via pvalue ranking
   pvals <- result_dt$pvalue
-  pvals[is.na(pvals)] <- 1
+  pvals[is.na(pvals)] <- 1  # untestable genes go to the bottom of the ranking
   ord <- order(pvals)
   truth_ord <- truth[ord]
   # simple AUC via rank-sum (Mann-Whitney U / (n_pos*n_neg))
+  # = probability that a random true DE gene has a smaller p-value than a
+  #   random unchanged gene (0.5 = random guessing, 1 = perfect ranking).
   ranks <- rank(-pvals)  # higher rank = lower p-value = more likely DE
   n_pos <- sum(truth); n_neg <- length(truth) - n_pos
   auc <- if (n_pos > 0 && n_neg > 0) {
@@ -170,6 +206,8 @@ compute_metrics <- function(result_dt, truth_de_idx, feature_ids) {
   } else NA_real_
 
   # partial AUC (FPR < 0.1): restrict to top 10% of negatives by p-value rank
+  # Builds the ROC curve by trying every p-value as a threshold, then takes
+  # the area (trapezoid rule) over the low-false-positive part only.
   fpr_cutoff <- 0.1
   thresholds <- sort(unique(pvals))
   partial_auc <- NA_real_
@@ -188,6 +226,8 @@ compute_metrics <- function(result_dt, truth_de_idx, feature_ids) {
   }, error = function(e) {})
 
   # FDR calibration at nominal thresholds
+  # If a method is well calibrated, calling at padj < 0.05 should give an
+  # observed FDR close to (or below) 0.05.
   calib <- sapply(nominal_fdrs, function(nf) {
     call <- !is.na(result_dt$padj) & result_dt$padj < nf
     if (sum(call) == 0) return(0)
@@ -199,6 +239,7 @@ compute_metrics <- function(result_dt, truth_de_idx, feature_ids) {
     auc = auc, partial_auc = partial_auc, n_called = n_called, calib)
 }
 
+# Average of each pair of neighbouring values (used for the trapezoid rule).
 zoo_mean <- function(x) (head(x, -1) + tail(x, -1)) / 2
 
 ## ---- run simulation grid ---------------------------------------------------
@@ -208,9 +249,10 @@ null_check <- list()
 for (n_per_group in sample_sizes) {
   cat(sprintf("\n== Simulating n = %d per group ==\n", n_per_group))
   for (rep_i in seq_len(n_replicates)) {
-    seed <- 1000 * n_per_group + rep_i
+    seed <- 1000 * n_per_group + rep_i  # unique, reproducible seed per dataset
     sim <- simulate_dataset(n_per_group, seed)
     for (method_name in names(methods)) {
+      # A failing method is logged and skipped, not allowed to stop the run.
       res <- tryCatch(methods[[method_name]](sim$counts, sim$group),
                        error = function(e) { cat(sprintf("WARN: %s failed at n=%d rep=%d: %s\n", method_name, n_per_group, rep_i, conditionMessage(e))); NULL })
       if (is.null(res)) next
@@ -222,6 +264,7 @@ for (n_per_group in sample_sizes) {
   }
 
   # null-only check (0% DE), once per sample size
+  # With no true changes, every call is a false positive.
   sim_null <- simulate_dataset(n_per_group, seed = 999000 + n_per_group, pct_de_setting = 0)
   for (method_name in names(methods)) {
     res <- tryCatch(methods[[method_name]](sim_null$counts, sim_null$group), error = function(e) NULL)
@@ -232,6 +275,7 @@ for (n_per_group in sample_sizes) {
   }
 }
 
+# c() above turned everything into character, so convert back to numbers.
 results_dt <- rbindlist(all_results)
 for (col in c("n_per_group", "replicate", "seed", "sensitivity", "precision", "observed_fdr",
               "auc", "partial_auc", "n_called", paste0("obs_fdr_at_", nominal_fdrs))) {
@@ -253,6 +297,7 @@ summary_dt <- results_dt[, .(
 fwrite(summary_dt, file.path(sim_dir, "rna_sim_summary.csv"))
 
 ## ---- plots: each metric vs sample size, one line per method --------------------
+# Error bars = mean +/- 1 SD over the 30 replicate datasets.
 for (metric in c("sensitivity", "precision", "observed_fdr", "auc")) {
   mean_col <- paste0(metric, "_mean")
   sd_col <- paste0(metric, "_sd")
